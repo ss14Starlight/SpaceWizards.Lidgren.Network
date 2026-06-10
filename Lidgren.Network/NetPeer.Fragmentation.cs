@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Threading;
 using System.Collections.Generic;
 
@@ -7,6 +7,11 @@ namespace Lidgren.Network
 	public partial class NetPeer
 	{
 		private int m_lastUsedFragmentGroup;
+
+		// Starlight start 
+		private long m_fragmentReassemblyBytes;
+		private double m_lastFragmentGroupSweep;
+		// Starlight end
 
 		private readonly Dictionary<NetConnection, Dictionary<int, ReceivedFragmentGroup>> m_receivedFragmentGroups;
 
@@ -87,70 +92,191 @@ namespace Lidgren.Network
 				out int chunkNumber
 			);
 
-			NetException.Assert(im.LengthBytes > ptr);
+			// Starlight start 
+			int payloadLength = im.LengthBytes - ptr;
+			int totalBytes = NetUtility.BytesToHoldBits(totalBits);
 
-			NetException.Assert(group > 0);
-			NetException.Assert(totalBits > 0);
-			NetException.Assert(chunkByteSize > 0);
-			
-			int totalBytes = NetUtility.BytesToHoldBits((int)totalBits);
-			int totalNumChunks = totalBytes / chunkByteSize;
-			if (totalNumChunks * chunkByteSize < totalBytes)
-				totalNumChunks++;
-
-			NetException.Assert(chunkNumber < totalNumChunks);
-
-			if (chunkNumber >= totalNumChunks)
+			if (im.SenderConnection == null
+				|| group <= 0
+				|| totalBits <= 0
+				|| chunkByteSize <= 0
+				|| chunkByteSize > NetConstants.MaximumFragmentChunkSize
+				|| totalBytes <= 0
+				|| totalBytes > NetConstants.MaximumFragmentGroupSize
+				|| payloadLength <= 0
+				|| payloadLength > chunkByteSize)
 			{
-				LogWarning($"Index out of bounds for chunk {chunkNumber} (total chunks {totalNumChunks})");
+				LogWarning($"Dropping malformed fragment from {im.SenderEndPoint} (group={group}, totalBits={totalBits}, chunkByteSize={chunkByteSize}, payload={payloadLength})");
+				Recycle(im);
 				return;
 			}
 
-			NetException.Assert(im.SenderConnection != null);
+			int totalNumChunks = (totalBytes + chunkByteSize - 1) / chunkByteSize;
 
-			if (!m_receivedFragmentGroups.TryGetValue(im.SenderConnection, out Dictionary<int, ReceivedFragmentGroup>? groups))
+			if (totalNumChunks > NetConstants.MaximumFragmentTotalChunks
+				|| chunkNumber < 0
+				|| chunkNumber >= totalNumChunks
+				|| (long)chunkNumber * chunkByteSize + payloadLength > totalBytes)
 			{
-				groups = new Dictionary<int, ReceivedFragmentGroup>();
-				m_receivedFragmentGroups[im.SenderConnection] = groups;
+				LogWarning($"Dropping out-of-range fragment {chunkNumber}/{totalNumChunks} from {im.SenderEndPoint}");
+				Recycle(im);
+				return;
 			}
 
-			if (!groups.TryGetValue(group, out ReceivedFragmentGroup? info))
+			NetConnection sender = im.SenderConnection!;
+
+			if (!m_receivedFragmentGroups.TryGetValue(sender, out Dictionary<int, ReceivedFragmentGroup>? groups))
 			{
-				info = new ReceivedFragmentGroup(new byte[totalBytes], new NetBitVector(totalNumChunks));
+				groups = new Dictionary<int, ReceivedFragmentGroup>();
+				m_receivedFragmentGroups[sender] = groups;
+			}
+
+			bool isNewGroup = !groups.TryGetValue(group, out ReceivedFragmentGroup? info);
+
+			// A later fragment must agree with the size/chunking the group was created with.
+			if (!isNewGroup && (info!.TotalBytes != totalBytes || info.ChunkByteSize != chunkByteSize))
+			{
+				LogWarning($"Dropping inconsistent fragment for group {group} from {im.SenderEndPoint}");
+				Recycle(im);
+				return;
+			}
+
+			// Bound concurrent groups per connection.
+			if (isNewGroup && groups.Count >= NetConstants.MaximumConcurrentFragmentGroups)
+			{
+				LogWarning($"Too many concurrent fragment groups from {im.SenderEndPoint}; dropping fragment");
+				Recycle(im);
+				return;
+			}
+
+			if (!isNewGroup && info!.Chunks.ContainsKey(chunkNumber))
+			{
+				Recycle(im);
+				return;
+			}
+
+			long chunkCharge = payloadLength + NetConstants.FragmentChunkOverheadBytes;
+			long connectionBytes = 0;
+			foreach (ReceivedFragmentGroup g in groups.Values)
+				connectionBytes += g.ReceivedBytes;
+
+			if (connectionBytes + chunkCharge > NetConstants.MaximumFragmentReassemblyBytesPerConnection
+				|| m_fragmentReassemblyBytes + chunkCharge > NetConstants.MaximumFragmentReassemblyBytes)
+			{
+				LogWarning($"Fragment reassembly budget exceeded; dropping fragment from {im.SenderEndPoint}");
+				Recycle(im);
+				return;
+			}
+
+			if (isNewGroup)
+			{
+				info = new ReceivedFragmentGroup(totalBytes, chunkByteSize, totalNumChunks);
+				info.CreatedAt = NetTime.Now;
 				groups[group] = info;
 			}
 
-			info.ReceivedChunks[chunkNumber] = true;
-			//info.LastReceived = (float)NetTime.Now;
+			// store this chunk's payload (copied out of the incoming message, which is recycled below)
+			byte[] payload = new byte[payloadLength];
+			Buffer.BlockCopy(im.Data, ptr, payload, 0, payloadLength);
+			info!.Chunks[chunkNumber] = payload;
+			info.ReceivedBytes += chunkCharge;
+			info.LastReceived = NetTime.Now;
+			m_fragmentReassemblyBytes += chunkCharge;
 
-			// copy to data
-			int offset = (chunkNumber * chunkByteSize);
-			Buffer.BlockCopy(im.Data, ptr, info.Data, offset, im.LengthBytes - ptr);
+			LogVerbose($"Received fragment {chunkNumber} of {totalNumChunks} ({info.Chunks.Count} chunks received)");
 
-			int cnt = info.ReceivedChunks.Count();
-			//LogVerbose($"Found fragment #{chunkNumber} in group {group} offset {offset} of total bits {totalBits} (total chunks done {cnt})");
-
-			LogVerbose($"Received fragment {chunkNumber} of {totalNumChunks} ({cnt} chunks received)");
-
-			if (info.ReceivedChunks.Count() == totalNumChunks)
+			if (info.Chunks.Count == totalNumChunks)
 			{
-				// Done! Transform this incoming message
-				im.m_data = info.Data;
-				im.m_bitLength = (int)totalBits;
+				byte[] data = new byte[totalBytes];
+				foreach (KeyValuePair<int, byte[]> kv in info.Chunks)
+					Buffer.BlockCopy(kv.Value, 0, data, kv.Key * chunkByteSize, kv.Value.Length);
+
+				groups.Remove(group);
+				m_fragmentReassemblyBytes -= info.ReceivedBytes;
+				if (m_fragmentReassemblyBytes < 0)
+					m_fragmentReassemblyBytes = 0;
+
+				im.m_data = data;
+				im.m_bitLength = totalBits;
 				im.m_isFragment = false;
 
 				LogVerbose($"Fragment group #{group} fully received in {totalNumChunks} chunks ({totalBits} bits)");
-				groups.Remove(group);
-
 				ReleaseMessage(im);
 			}
 			else
 			{
-				// data has been copied; recycle this incoming message
+				// payload has been copied out; recycle this incoming message
 				Recycle(im);
 			}
-
-			return;
+			// Starlight end
 		}
+
+		// Starlight start 
+		private void SweepExpiredFragmentGroups(double now)
+		{
+			VerifyNetworkThread();
+
+			if (now - m_lastFragmentGroupSweep < NetConstants.FragmentGroupSweepIntervalSeconds && now >= m_lastFragmentGroupSweep)
+				return;
+			m_lastFragmentGroupSweep = now;
+
+			if (m_receivedFragmentGroups.Count == 0)
+			{
+				m_fragmentReassemblyBytes = 0;
+				return;
+			}
+
+			long liveBytes = 0;
+			List<NetConnection>? emptyConnections = null;
+
+			foreach (var connectionGroups in m_receivedFragmentGroups)
+			{
+				Dictionary<int, ReceivedFragmentGroup> groups = connectionGroups.Value;
+				List<int>? expired = null;
+
+				foreach (var groupEntry in groups)
+				{
+					// Evict on idle (no new chunk for a while) OR on total lifetime (kept alive by keepalives but
+					// never completing — the pool-pinning case).
+					if (now - groupEntry.Value.LastReceived > NetConstants.FragmentGroupTimeoutSeconds
+						|| now - groupEntry.Value.CreatedAt > NetConstants.FragmentGroupMaxLifetimeSeconds)
+						(expired ??= new List<int>()).Add(groupEntry.Key);
+					else
+						liveBytes += groupEntry.Value.ReceivedBytes;
+				}
+
+				if (expired != null)
+				{
+					foreach (int groupId in expired)
+						groups.Remove(groupId);
+					LogVerbose($"Evicted {expired.Count} stale fragment group(s)");
+				}
+
+				if (groups.Count == 0)
+					(emptyConnections ??= new List<NetConnection>()).Add(connectionGroups.Key);
+			}
+
+			if (emptyConnections != null)
+			{
+				foreach (NetConnection connection in emptyConnections)
+					m_receivedFragmentGroups.Remove(connection);
+			}
+
+			m_fragmentReassemblyBytes = liveBytes;
+		}
+
+		private void DropFragmentGroupsForConnection(NetConnection connection)
+		{
+			VerifyNetworkThread();
+
+			if (m_receivedFragmentGroups.Remove(connection, out Dictionary<int, ReceivedFragmentGroup>? groups))
+			{
+				foreach (ReceivedFragmentGroup g in groups.Values)
+					m_fragmentReassemblyBytes -= g.ReceivedBytes;
+				if (m_fragmentReassemblyBytes < 0)
+					m_fragmentReassemblyBytes = 0;
+			}
+		}
+		// Starlight end
 	}
 }

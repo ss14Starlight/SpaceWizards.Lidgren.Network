@@ -327,6 +327,9 @@ namespace Lidgren.Network
 				m_frameCounter++;
 				m_lastHeartbeat = now;
 
+				// Starlight 
+				SweepExpiredFragmentGroups(now);
+
 				// do handshake heartbeats
 				if ((m_frameCounter % 3) == 0)
 				{
@@ -377,6 +380,8 @@ namespace Lidgren.Network
 							//
 							m_connections.RemoveAt(i);
 							m_connectionLookup.Remove((NetSocketAddress)conn.RemoteEndPoint);
+							// Starlight start
+							DropFragmentGroupsForConnection(conn);
 						}
 					}
 				}

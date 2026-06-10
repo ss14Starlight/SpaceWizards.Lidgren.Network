@@ -40,6 +40,19 @@ namespace Lidgren.Network
 
 		internal const int MaxFragmentationGroups = ushort.MaxValue - 1;
 
+		// Starlight start 
+		internal const int MaximumFragmentChunkSize = ((ushort.MaxValue + 1) / 8) - 1; // 8191
+		internal const int MaximumFragmentGroupSize = 16 * 1024 * 1024;                // 16 MiB per group
+		internal const int MaximumFragmentTotalChunks = 262144;
+		internal const int FragmentChunkOverheadBytes = 64;
+		internal const int MaximumConcurrentFragmentGroups = 64;
+		internal const long MaximumFragmentReassemblyBytesPerConnection = 8L * 1024 * 1024;   // 8 MiB
+		internal const long MaximumFragmentReassemblyBytes = 128L * 1024 * 1024;             // 128 MiB total
+		internal const double FragmentGroupTimeoutSeconds = 30.0;
+		internal const double FragmentGroupMaxLifetimeSeconds = 60.0;
+		internal const double FragmentGroupSweepIntervalSeconds = 1.0;
+		// Starlight end
+
 		internal const int UnfragmentedMessageHeaderSize = 5;
 
 		/// <summary>
